@@ -97,7 +97,8 @@ class MainActivity : Activity() {
                 "Equalizer output-mix Android dengan band yang tersedia dari perangkat. " +
                     "Sentuh sebuah titik lalu geser vertikal untuk mengubah gain. " +
                     "Visualizer membutuhkan izin audio untuk membaca spektrum output yang sedang diputar. " +
-                    "Efek ini hanya bekerja jika firmware menyediakan akses equalizer global."
+                    "Efek ini hanya bekerja jika firmware menyediakan akses equalizer global.\n\n" +
+                    "Dibuat oleh RAFA AUDIO™."
             )
             .setPositiveButton("Mengerti", null)
             .show()

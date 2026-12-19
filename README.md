@@ -32,3 +32,7 @@ support for a global output-mix visualizer.
 
 Android does not provide a general public API for reliably inserting a custom
 parametric processor into every app's audio output across Android 7 and newer.
+
+## Credits
+
+Created by RAFA AUDIO™.
