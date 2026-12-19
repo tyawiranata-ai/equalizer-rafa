@@ -3,6 +3,8 @@
 Native Android equalizer interface and controller for the device output mix.
 Minimum Android version: Android 7.0 (API 24).
 
+![Tampilan aplikasi](assets/screenshot.png)
+
 ## Build
 
 Install JDK 17, Gradle 8.9, and Android SDK Platform 35 / Build Tools 35.0.0,
