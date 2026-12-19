@@ -30,5 +30,10 @@ reflect the bands actually exposed by the device. The live output spectrum
 visualizer requires the Android audio permission and depends on firmware
 support for a global output-mix visualizer.
 
+The 15-band controls are mapped to the device's available global EQ bands; they
+cannot change the hardware band count. The subwoofer control adds a low-frequency
+boost or cut over 20–200 Hz using the same output EQ, and does not route audio to
+a separate subwoofer output.
+
 Android does not provide a general public API for reliably inserting a custom
 parametric processor into every app's audio output across Android 7 and newer.

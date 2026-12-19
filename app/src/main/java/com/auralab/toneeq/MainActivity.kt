@@ -94,10 +94,11 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Tentang Tone EQ")
             .setMessage(
-                "Equalizer output-mix Android dengan band yang tersedia dari perangkat. " +
+                "EQ 15-band mengatur respons output menggunakan band yang tersedia dari perangkat. " +
+                    "Kontrol subwoofer menambah atau mengurangi frekuensi rendah 20–200 Hz. " +
                     "Sentuh sebuah titik lalu geser vertikal untuk mengubah gain. " +
                     "Visualizer membutuhkan izin audio untuk membaca spektrum output yang sedang diputar. " +
-                    "Efek ini hanya bekerja jika firmware menyediakan akses equalizer global."
+                    "Jumlah band hardware tetap bergantung pada perangkat dan firmware."
             )
             .setPositiveButton("Mengerti", null)
             .show()
@@ -133,18 +134,22 @@ class MainActivity : Activity() {
 }
 
 private class GlobalEqEngine(context: android.content.Context) {
+    private data class EqSnapshot(val gainsDb: List<Int>, val subwooferDb: Int)
+
     private val preferences = context.getSharedPreferences("tone_eq", android.content.Context.MODE_PRIVATE)
     private var effect: Equalizer? = null
     private var deviceFrequenciesHz: List<Int> = emptyList()
-    private var history = mutableListOf<List<Int>>()
+    private var history = mutableListOf<EqSnapshot>()
     private var historyIndex = -1
-    private var editStart: List<Int>? = null
-    private var aSnapshot: List<Int>? = null
-    private var bSnapshot: List<Int>? = null
+    private var editStart: EqSnapshot? = null
+    private var aSnapshot: EqSnapshot? = null
+    private var bSnapshot: EqSnapshot? = null
 
     var frequenciesHz: List<Int> = standardFrequencies
         private set
     var gainsDb: MutableList<Int> = MutableList(15) { 0 }
+        private set
+    var subwooferDb: Int = 0
         private set
     var deviceBandCount: Int = 0
         private set
@@ -208,12 +213,13 @@ private class GlobalEqEngine(context: android.content.Context) {
                     )
                 }
             }
+            subwooferDb = preferences.getInt("subwooferDb", 0).coerceIn(minDb, maxDb)
             enabled = preferences.getBoolean("enabled", true)
             available = true
             candidate.enabled = enabled
             applyAll()
             if (available) {
-                remember(gainsDb.toList())
+                remember(snapshot())
                 status = if (enabled) {
                     "Equalizer output-mix aktif • 15-band interface • perangkat menyediakan ${count} band."
                 } else {
@@ -236,7 +242,7 @@ private class GlobalEqEngine(context: android.content.Context) {
     }
 
     fun beginEdit() {
-        if (available) editStart = gainsDb.toList()
+        if (available) editStart = snapshot()
     }
 
     fun setGain(index: Int, gainDb: Int) {
@@ -252,12 +258,26 @@ private class GlobalEqEngine(context: android.content.Context) {
         }
     }
 
+    fun setSubwooferGain(gainDb: Int) {
+        if (!available) return
+        val bounded = gainDb.coerceIn(minDb, maxDb)
+        if (subwooferDb == bounded) return
+        subwooferDb = bounded
+        try {
+            applyAll()
+        } catch (error: RuntimeException) {
+            status = "Gagal mengubah level subwoofer: ${error.message ?: error.javaClass.simpleName}"
+            available = false
+        }
+    }
+
     fun endEdit() {
         val before = editStart
         editStart = null
-        if (before != null && before != gainsDb) {
+        val current = snapshot()
+        if (before != null && before != current) {
             remember(before)
-            remember(gainsDb.toList())
+            remember(current)
             save()
         }
     }
@@ -278,12 +298,12 @@ private class GlobalEqEngine(context: android.content.Context) {
     fun toggleSlot() {
         if (!available) return
         if (activeSlot == 'A') {
-            aSnapshot = gainsDb.toList()
-            gainsDb = (bSnapshot ?: gainsDb.toList()).toMutableList()
+            aSnapshot = snapshot()
+            restore(bSnapshot ?: snapshot())
             activeSlot = 'B'
         } else {
-            bSnapshot = gainsDb.toList()
-            gainsDb = (aSnapshot ?: gainsDb.toList()).toMutableList()
+            bSnapshot = snapshot()
+            restore(aSnapshot ?: snapshot())
             activeSlot = 'A'
         }
         applyAll()
@@ -305,12 +325,13 @@ private class GlobalEqEngine(context: android.content.Context) {
         frequenciesHz.indices.forEach { index ->
             setGain(index, reference[index])
         }
+        setSubwooferGain(if (name == "Bass") 6 else 0)
         endEdit()
     }
 
     fun responseAt(frequency: Double): Double {
         if (!enabled) return 0.0
-        return frequenciesHz.indices.sumOf { index ->
+        val eqResponse = frequenciesHz.indices.sumOf { index ->
             val center = frequenciesHz[index].toDouble()
             val spacing = when {
                 frequenciesHz.size == 1 -> 0.8
@@ -323,6 +344,7 @@ private class GlobalEqEngine(context: android.content.Context) {
             val distance = ln(frequency / center) / width
             gainsDb[index] * exp(-0.5 * distance * distance)
         }
+        return eqResponse + subwooferDb * subwooferWeight(frequency)
     }
 
     fun release() {
@@ -335,7 +357,7 @@ private class GlobalEqEngine(context: android.content.Context) {
         val next = historyIndex + direction
         if (next !in history.indices) return
         historyIndex = next
-        gainsDb = history[historyIndex].toMutableList()
+        restore(history[historyIndex])
         applyAll()
         save()
     }
@@ -344,7 +366,8 @@ private class GlobalEqEngine(context: android.content.Context) {
         val current = effect ?: return
         try {
             deviceFrequenciesHz.forEachIndexed { index, frequency ->
-                val gain = interpolateValues(frequency, frequenciesHz, gainsDb)
+                val gain = interpolateValues(frequency, frequenciesHz, gainsDb) +
+                    subwooferDb * subwooferWeight(frequency.toDouble())
                 current.setBandLevel(index.toShort(), (gain.coerceIn(minDb, maxDb) * 100).toShort())
             }
         } catch (error: RuntimeException) {
@@ -354,7 +377,14 @@ private class GlobalEqEngine(context: android.content.Context) {
         }
     }
 
-    private fun remember(snapshot: List<Int>) {
+    private fun snapshot() = EqSnapshot(gainsDb.toList(), subwooferDb)
+
+    private fun restore(snapshot: EqSnapshot) {
+        gainsDb = snapshot.gainsDb.toMutableList()
+        subwooferDb = snapshot.subwooferDb
+    }
+
+    private fun remember(snapshot: EqSnapshot) {
         if (historyIndex >= 0 && history.getOrNull(historyIndex) == snapshot) return
         while (history.lastIndex > historyIndex) history.removeAt(history.lastIndex)
         history.add(snapshot)
@@ -363,7 +393,16 @@ private class GlobalEqEngine(context: android.content.Context) {
     }
 
     private fun save() {
-        preferences.edit().putString("gains", gainsDb.joinToString(",")).apply()
+        preferences.edit()
+            .putString("gains", gainsDb.joinToString(","))
+            .putInt("subwooferDb", subwooferDb)
+            .apply()
+    }
+
+    private fun subwooferWeight(frequency: Double): Double = when {
+        frequency <= 80.0 -> 1.0
+        frequency >= 200.0 -> 0.0
+        else -> 1.0 - ln(frequency / 80.0) / ln(200.0 / 80.0)
     }
 
     companion object {
@@ -407,6 +446,7 @@ private class EqualizerView(
     private val buttonRects = mutableMapOf<String, android.graphics.RectF>()
     private var graph = android.graphics.RectF()
     private var slider = android.graphics.RectF()
+    private var subwooferSlider = android.graphics.RectF()
     private var selected = 0
     private var dragMode = ""
     private var abButton = android.graphics.RectF()
@@ -513,11 +553,14 @@ private class EqualizerView(
         drawHeader(canvas, width)
 
         val compact = height < 520f
-        val graphTop = if (compact) 72f else 84f
-        val graphBottom = if (compact) height * 0.57f else height * 0.65f
+        val graphTop = if (width < 500f) 84f else if (compact) 72f else 84f
+        val graphBottom = minOf(
+            if (compact) height * 0.57f else height * 0.65f,
+            height - 220f
+        ).coerceAtLeast(graphTop + 72f)
         graph = android.graphics.RectF(18f, graphTop, width - 18f, graphBottom)
         drawGraph(canvas)
-        drawControls(canvas, width, height, compact)
+        drawControls(canvas, width, height)
         drawFooter(canvas, width, height)
         canvas.restore()
     }
@@ -525,12 +568,33 @@ private class EqualizerView(
     private fun drawHeader(canvas: android.graphics.Canvas, width: Float) {
         drawText(canvas, "TONE", 20f, 29f, 15f, cyan, bold = true)
         drawText(canvas, "EQ", 70f, 29f, 15f, accent, bold = true)
-        drawText(canvas, "15-BAND GRAPH  /  DEVICE OUTPUT", 20f, 49f, 8f, muted, bold = true)
-
         val right = width - 16f
         enableButton = android.graphics.RectF(right - 73f, 12f, right, 40f)
         drawButton(canvas, enableButton, if (engine.enabled) "ON" else "BYPASS",
             if (engine.enabled) cyan else muted, engine.available)
+        buttonRects["enable"] = enableButton
+
+        if (width < 500f) {
+            var x = 18f
+            fun addButton(key: String, label: String, buttonWidth: Float, color: Int, active: Boolean) {
+                val area = android.graphics.RectF(x, 46f, x + buttonWidth, 68f)
+                drawButton(canvas, area, label, color, active)
+                buttonRects[key] = area
+                x += buttonWidth + 4f
+            }
+            addButton("status", "STATUS", 52f, muted, true)
+            addButton("help", "?", 26f, muted, true)
+            addButton("preset", "PRESET", 52f, accent, engine.available)
+            abButton = android.graphics.RectF(x, 46f, x + 44f, 68f)
+            drawButton(canvas, abButton, "A/B ${engine.activeSlot}", cyan, engine.available)
+            buttonRects["ab"] = abButton
+            x += 48f
+            addButton("undo", "↶", 28f, muted, engine.available)
+            addButton("redo", "↷", 28f, muted, engine.available)
+            return
+        }
+
+        drawText(canvas, "15-BAND EQ  +  SUBWOOFER", 20f, 49f, 8f, muted, bold = true)
         val statusRect = android.graphics.RectF(right - 73f, 45f, right, 65f)
         drawButton(canvas, statusRect, "STATUS", muted, true)
         buttonRects["status"] = statusRect
@@ -559,7 +623,6 @@ private class EqualizerView(
         buttonRects["help"] = help
         buttonRects["preset"] = preset
         buttonRects["ab"] = abButton
-        buttonRects["enable"] = enableButton
     }
 
     private fun drawGraph(canvas: android.graphics.Canvas) {
@@ -696,7 +759,7 @@ private class EqualizerView(
         }
     }
 
-    private fun drawControls(canvas: android.graphics.Canvas, width: Float, height: Float, compact: Boolean) {
+    private fun drawControls(canvas: android.graphics.Canvas, width: Float, height: Float) {
         val top = graph.bottom + 18f
         val bottom = height - 52f
         rect.set(18f, top, width - 18f, bottom.coerceAtLeast(top + 50f))
@@ -723,14 +786,33 @@ private class EqualizerView(
         drawText(canvas, "0", sliderX(0, sliderLeft, sliderRight), top + 61f, 8f, muted, center = true)
         drawText(canvas, "+${engine.maxDb}", sliderRight, top + 61f, 8f, muted, alignRight = true)
 
-        if (!compact || height > top + 110f) {
-            val controlY = bottom - 17f
-            val names = listOf("FREQ  ${formatFrequency(frequency)}", "Q  DEVICE")
-            names.forEachIndexed { index, label ->
-                val x = if (index == 0) 30f else width * 0.54f
-                drawText(canvas, label, x, controlY, 8f, muted, bold = true)
-            }
-        }
+        drawText(canvas, "SUBWOOFER  20–200 Hz", 30f, top + 88f, 9f, muted, bold = true)
+        drawText(
+            canvas,
+            "${if (engine.subwooferDb > 0) "+" else ""}${engine.subwooferDb} dB",
+            width - 30f,
+            top + 88f,
+            10f,
+            accent,
+            bold = true,
+            alignRight = true
+        )
+        val subwooferY = top + 110f
+        subwooferSlider = android.graphics.RectF(sliderLeft, top + 91f, sliderRight, top + 132f)
+        paint.color = 0xFF3A3D48.toInt()
+        canvas.drawRoundRect(sliderLeft, subwooferY - 2f, sliderRight, subwooferY + 2f, 4f, 4f, paint)
+        paint.color = accent
+        canvas.drawLine(
+            sliderLeft,
+            subwooferY,
+            sliderX(engine.subwooferDb, sliderLeft, sliderRight),
+            subwooferY,
+            paint
+        )
+        canvas.drawCircle(sliderX(engine.subwooferDb, sliderLeft, sliderRight), subwooferY, 7f, paint)
+        drawText(canvas, "${engine.minDb}", sliderLeft, top + 132f, 8f, muted)
+        drawText(canvas, "0", sliderX(0, sliderLeft, sliderRight), top + 132f, 8f, muted, center = true)
+        drawText(canvas, "+${engine.maxDb}", sliderRight, top + 132f, 8f, muted, alignRight = true)
         if (!engine.available) {
             paint.color = 0x66111117
             canvas.drawRoundRect(rect, 12f, 12f, paint)
@@ -784,12 +866,19 @@ private class EqualizerView(
                     updateGainFromX(x)
                     return true
                 }
+                if (subwooferSlider.contains(x, y) && engine.available) {
+                    engine.beginEdit()
+                    dragMode = "subwoofer"
+                    updateSubwooferFromX(x)
+                    return true
+                }
                 return true
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 when (dragMode) {
                     "node" -> updateGainFromY(y)
                     "slider" -> updateGainFromX(x)
+                    "subwoofer" -> updateSubwooferFromX(x)
                 }
                 return true
             }
@@ -802,7 +891,7 @@ private class EqualizerView(
                     "help" -> actions.showHelp()
                     "status" -> actions.showStatus()
                     "enable" -> engine.setEnabled(!engine.enabled)
-                    "node", "slider" -> engine.endEdit()
+                    "node", "slider", "subwoofer" -> engine.endEdit()
                 }
                 dragMode = ""
                 invalidate()
@@ -829,6 +918,15 @@ private class EqualizerView(
         if (right <= left) return
         val ratio = ((x - left) / (right - left)).coerceIn(0f, 1f)
         engine.setGain(selected, (engine.minDb + ratio * (engine.maxDb - engine.minDb)).toInt())
+        invalidate()
+    }
+
+    private fun updateSubwooferFromX(x: Float) {
+        val left = subwooferSlider.left
+        val right = subwooferSlider.right
+        if (right <= left) return
+        val ratio = ((x - left) / (right - left)).coerceIn(0f, 1f)
+        engine.setSubwooferGain((engine.minDb + ratio * (engine.maxDb - engine.minDb)).toInt())
         invalidate()
     }
 
