@@ -368,7 +368,10 @@ private class GlobalEqEngine(context: android.content.Context) {
             deviceFrequenciesHz.forEachIndexed { index, frequency ->
                 val gain = interpolateValues(frequency, frequenciesHz, gainsDb) +
                     subwooferDb * subwooferWeight(frequency.toDouble())
-                current.setBandLevel(index.toShort(), (gain.coerceIn(minDb, maxDb) * 100).toShort())
+                val level = (gain.coerceIn(minDb.toDouble(), maxDb.toDouble()) * 100)
+                    .toInt()
+                    .toShort()
+                current.setBandLevel(index.toShort(), level)
             }
         } catch (error: RuntimeException) {
             available = false
