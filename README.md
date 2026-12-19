@@ -3,7 +3,7 @@
 Native Android equalizer interface and controller for the device output mix.
 Minimum Android version: Android 7.0 (API 24).
 
-![Tampilan aplikasi](assets/screenshot.png)
+![Tampilan aplikasi](https://github.com/tyawiranata-ai/equalizer-rafa/blob/main/Gemini_Generated_Image_0aed9dd51078d3ef.jpeg)
 
 ## Build
 
