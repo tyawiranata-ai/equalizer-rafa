@@ -7,11 +7,16 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.View
 import android.media.audiofx.Equalizer
-import android.media.audiofx.Visualizer
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
-private val standardFrequencies = listOf(
+internal val standardFrequencies = listOf(
     25, 40, 63, 100, 160, 250, 400, 630, 1_000,
     1_600, 2_500, 4_000, 6_300, 10_000, 16_000
 )
@@ -92,11 +97,12 @@ class MainActivity : Activity() {
 
     private fun showHelpDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Tentang Tone EQ")
+            .setTitle("Tentang Rafa EQ")
             .setMessage(
                 "EQ 15-band mengatur respons output menggunakan band yang tersedia dari perangkat. " +
                     "Kontrol subwoofer menambah atau mengurangi frekuensi rendah 20–200 Hz. " +
                     "Sentuh sebuah titik lalu geser vertikal untuk mengubah gain. " +
+                    "Geser kenop subwoofer secara vertikal atau melingkar; ketuk dua kali untuk reset ke 0 dB. " +
                     "Visualizer membutuhkan izin audio untuk membaca spektrum output yang sedang diputar. " +
                     "Jumlah band hardware tetap bergantung pada perangkat dan firmware."
             )
@@ -449,79 +455,47 @@ private class EqualizerView(
     private val buttonRects = mutableMapOf<String, android.graphics.RectF>()
     private var graph = android.graphics.RectF()
     private var slider = android.graphics.RectF()
-    private var subwooferSlider = android.graphics.RectF()
-    private var selected = 0
+    private var subwooferKnobBounds = android.graphics.RectF()
+    private var subwooferKnobArc = android.graphics.RectF()
+    private var lastSubwooferTapTime = 0L
+    private var knobDownX = 0f
+    private var knobDownY = 0f
+    private var knobStartGain = 0f
+    private var knobDragGain = 0f
+    private var knobLastAngle = 0f
+    private var knobVerticalDrag = false
+    private var knobMoved = false
+    private var selected = standardFrequencies.indexOf(4_000).coerceAtLeast(0)
     private var dragMode = ""
     private var abButton = android.graphics.RectF()
     private var enableButton = android.graphics.RectF()
-    private var visualizer: Visualizer? = null
-    @Volatile private var visualizerLevels = FloatArray(standardFrequencies.size)
-    private var visualizerStatus = "VISUALIZER MENUNGGU IZIN AUDIO"
-    private val graphBandFrequencies = listOf(
-        25, 40, 63, 100, 160, 250, 400, 630, 1_000, 1_600, 2_500, 4_000, 6_300, 10_000, 16_000
+    @Volatile private var visualizerLevels = FloatArray(spectrumFrequenciesHz.size)
+    @Volatile private var visualizerStatus = "VISUALIZER MENUNGGU IZIN AUDIO"
+    private var graphPlot = android.graphics.RectF()
+    private val spectrumAnalyzer = SpectrumAnalyzer(
+        onSpectrum = { levels ->
+            visualizerLevels = levels
+            postInvalidateOnAnimation()
+        },
+        onStatus = { status ->
+            visualizerStatus = status
+            postInvalidateOnAnimation()
+        }
     )
     private val background = context.getColor(R.color.app_background)
-    private val panel = context.getColor(R.color.surface)
     private val border = context.getColor(R.color.surface_border)
     private val muted = context.getColor(R.color.text_muted)
     private val cyan = context.getColor(R.color.accent_teal)
     private val accent = context.getColor(R.color.accent_violet)
+    private val amber = context.getColor(R.color.accent_amber)
 
     init {
         isFocusable = true
-        contentDescription = "Tone EQ, equalizer output-mix perangkat"
+        contentDescription = "Rafa EQ, equalizer output-mix perangkat"
     }
 
     fun startVisualizer() {
-        if (visualizer != null) return
-        var candidate: Visualizer? = null
-        try {
-            val capture = Visualizer(0)
-            candidate = capture
-            capture.captureSize = Visualizer.getCaptureSizeRange()[1]
-            capture.setDataCaptureListener(
-                object : Visualizer.OnDataCaptureListener {
-                    override fun onWaveFormDataCapture(
-                        visualizer: Visualizer?,
-                        waveform: ByteArray?,
-                        samplingRate: Int
-                    ) = Unit
-
-                    override fun onFftDataCapture(
-                        visualizer: Visualizer?,
-                        fft: ByteArray?,
-                        samplingRate: Int
-                    ) {
-                        if (fft == null || samplingRate <= 0 || fft.isEmpty()) return
-                        val fftSize = fft.size
-                        val sampleRateHz = samplingRate / 1_000.0
-                        val levels = FloatArray(standardFrequencies.size)
-                        standardFrequencies.forEachIndexed { index, frequency ->
-                            val bin = (frequency * fftSize / sampleRateHz)
-                                .toInt()
-                                .coerceIn(1, (fftSize / 2 - 1).coerceAtLeast(1))
-                            val real = fft.getOrElse(bin * 2) { 0 }.toDouble()
-                            val imaginary = fft.getOrElse(bin * 2 + 1) { 0 }.toDouble()
-                            val magnitude = kotlin.math.sqrt(real * real + imaginary * imaginary)
-                            levels[index] = (magnitude / 48.0).coerceIn(0.0, 1.0).toFloat()
-                        }
-                        visualizerLevels = levels
-                        postInvalidateOnAnimation()
-                    }
-                },
-                Visualizer.getMaxCaptureRate(),
-                false,
-                true
-            )
-            capture.enabled = true
-            visualizer = capture
-            visualizerStatus = "LIVE AUDIO SPECTRUM"
-        } catch (_: RuntimeException) {
-            candidate?.release()
-            visualizer = null
-            visualizerStatus = "VISUALIZER TIDAK DIDUKUNG PERANGKAT"
-        }
-        invalidate()
+        spectrumAnalyzer.start()
     }
 
     fun setVisualizerPermissionDenied() {
@@ -530,15 +504,10 @@ private class EqualizerView(
     }
 
     fun stopVisualizer() {
-        visualizer?.let {
-            try {
-                it.enabled = false
-            } finally {
-                it.release()
-            }
-        }
-        visualizer = null
-        visualizerLevels = FloatArray(standardFrequencies.size)
+        spectrumAnalyzer.stop()
+        visualizerLevels = FloatArray(spectrumFrequenciesHz.size)
+        visualizerStatus = "VISUALIZER PAUSED"
+        postInvalidateOnAnimation()
     }
 
     override fun onDetachedFromWindow() {
@@ -554,7 +523,25 @@ private class EqualizerView(
         val height = this.height / density
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, width, height,
-            background, 0xFF111A2D.toInt(), android.graphics.Shader.TileMode.CLAMP
+            background, 0xFF111827.toInt(), android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, width, height, paint)
+        paint.shader = android.graphics.RadialGradient(
+            width * 0.18f,
+            height * 0.42f,
+            width * 0.9f,
+            intArrayOf(0x222DD4BF, 0x000B101B),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, width, height, paint)
+        paint.shader = android.graphics.RadialGradient(
+            width * 0.92f,
+            height * 0.82f,
+            width * 0.78f,
+            intArrayOf(0x1EA78BFA, 0x000B101B),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
         )
         canvas.drawRect(0f, 0f, width, height, paint)
         paint.shader = null
@@ -568,6 +555,12 @@ private class EqualizerView(
             height - 220f
         ).coerceAtLeast(graphTop + 72f)
         graph = android.graphics.RectF(18f, graphTop, width - 18f, graphBottom)
+        graphPlot = android.graphics.RectF(
+            graph.left + 28f,
+            graph.top + 27f,
+            graph.right - 8f,
+            graph.bottom - 24f
+        )
         drawGraph(canvas)
         drawControls(canvas, width, height)
         drawFooter(canvas, width, height)
@@ -575,12 +568,11 @@ private class EqualizerView(
     }
 
     private fun drawHeader(canvas: android.graphics.Canvas, width: Float) {
-        drawText(canvas, "TONE", 20f, 29f, 15f, cyan, bold = true)
-        drawText(canvas, "EQ", 70f, 29f, 15f, accent, bold = true)
+        drawText(canvas, "RAFA", 20f, 29f, 15f, cyan, bold = true)
+        drawText(canvas, "EQ", 72f, 29f, 15f, 0xFFEAF2FF.toInt(), bold = true)
         val right = width - 16f
         enableButton = android.graphics.RectF(right - 73f, 12f, right, 40f)
-        drawButton(canvas, enableButton, if (engine.enabled) "ON" else "BYPASS",
-            if (engine.enabled) cyan else muted, engine.available)
+        drawMasterToggle(canvas, enableButton)
         buttonRects["enable"] = enableButton
 
         if (width < 500f) {
@@ -635,19 +627,7 @@ private class EqualizerView(
     }
 
     private fun drawGraph(canvas: android.graphics.Canvas) {
-        paint.style = android.graphics.Paint.Style.FILL
-        paint.shader = android.graphics.LinearGradient(
-            0f, graph.top, 0f, graph.bottom,
-            0xFF202B43.toInt(), 0xFF121929.toInt(), android.graphics.Shader.TileMode.CLAMP
-        )
-        rect.set(graph)
-        canvas.drawRoundRect(rect, 16f, 16f, paint)
-        paint.shader = null
-        paint.style = android.graphics.Paint.Style.STROKE
-        paint.color = border
-        paint.strokeWidth = 1f
-        canvas.drawRoundRect(rect, 16f, 16f, paint)
-        paint.style = android.graphics.Paint.Style.FILL
+        drawGlassCard(canvas, graph, 20f, cyan, accent)
 
         drawText(canvas, "15-BAND RESPONSE", graph.left + 12f, graph.top - 7f, 8f, cyan, bold = true)
         val deviceLabel = if (engine.available) "DEVICE: ${engine.deviceBandCount} BANDS"
@@ -656,115 +636,183 @@ private class EqualizerView(
             graph.right - 12f, graph.top - 7f, 8f,
             if (engine.available) muted else accent, bold = true, alignRight = true)
 
-        val dbRange = 12f
-        val labelsDb = listOf(12, 6, 0, -6, -12)
+        val labelsDb = listOf(12f, 6f, 0f, -6f, -12f)
         labelsDb.forEach { db ->
-            val y = graphCenterY() - db / dbRange * (graph.height() * 0.44f)
-            paint.color = if (db == 0) 0xFF68758D.toInt() else 0xFF29344A.toInt()
-            paint.strokeWidth = if (db == 0) 1.2f else 0.7f
-            canvas.drawLine(graph.left, y, graph.right, y, paint)
-            drawText(canvas, if (db > 0) "+$db" else "$db", graph.left + 5f, y - 3f, 8f, muted)
+            val y = EqualizerGraphCanvas.gainToY(db, graphPlot)
+            paint.color = if (db == 0f) 0x559AAAC2 else 0x1A9AAAC2
+            paint.strokeWidth = if (db == 0f) 1.2f else 0.7f
+            canvas.drawLine(graphPlot.left, y, graphPlot.right, y, paint)
+            val label = when {
+                db > 0f -> "+${if (db % 1f == 0f) db.toInt() else db}"
+                db < 0f -> if (db % 1f == 0f) db.toInt().toString() else db.toString()
+                else -> "0"
+            }
+            drawText(canvas, label, graph.left + 5f, y - 3f, 8f, muted)
         }
 
         val labelsHz = listOf(20, 100, 1_000, 10_000, 20_000)
         labelsHz.forEach { frequency ->
             val x = frequencyX(frequency.toDouble())
-            paint.color = 0xFF29344A.toInt()
+            paint.color = 0x1A9AAAC2
             paint.strokeWidth = 0.7f
-            canvas.drawLine(x, graph.top, x, graph.bottom, paint)
+            canvas.drawLine(x, graphPlot.top, x, graphPlot.bottom, paint)
             drawText(canvas, when (frequency) {
                 1_000 -> "1k"
                 10_000 -> "10k"
                 else -> frequency.toString()
-            }, x, graph.bottom - 8f, 8f, muted, center = true)
+            }, x, graph.bottom - 8f, 8f, muted,
+                center = frequency != 20_000, alignRight = frequency == 20_000)
         }
 
-        val visualizerBaseline = graph.bottom - 19f
-        val maxVisualizerHeight = (graph.height() * 0.18f).coerceAtMost(38f)
-        visualizerLevels.forEachIndexed { index, level ->
-            val x = frequencyX(standardFrequencies[index].toDouble())
-            val barHeight = (level * maxVisualizerHeight).coerceAtLeast(2f)
-            paint.color = 0x8052E0C4.toInt()
-            canvas.drawRoundRect(
-                x - 3f,
-                visualizerBaseline - barHeight,
-                x + 3f,
-                visualizerBaseline,
-                3f,
-                3f,
-                paint
-            )
-        }
+        EqualizerGraphCanvas.drawSpectrum(
+            canvas,
+            graphPlot,
+            spectrumFrequenciesHz,
+            visualizerLevels,
+            paint
+        )
         drawText(
             canvas,
             visualizerStatus,
-            graph.left + 12f,
-            graph.bottom - 5f,
+            graph.right - 12f,
+            graph.top + 18f,
             7f,
-            if (visualizer != null) cyan else muted,
-            bold = true
+            if (visualizerStatus == "LIVE AUDIO SPECTRUM") cyan else muted,
+            bold = true,
+            alignRight = true
         )
 
-        graphBandFrequencies.forEachIndexed { index, frequency ->
+        standardFrequencies.forEachIndexed { index, frequency ->
             val x = frequencyX(frequency.toDouble())
-            val gain = engine.responseAt(frequency.toDouble()).coerceIn(-12.0, 12.0).toFloat()
-            val y = graphCenterY() - gain / dbRange * (graph.height() * 0.44f)
-            val previous = graphBandFrequencies.getOrElse(index - 1) { frequency }
-            val next = graphBandFrequencies.getOrElse(index + 1) { frequency }
+            val gain = engine.responseAt(frequency.toDouble()).coerceIn(-15.0, 15.0).toFloat()
+            val y = EqualizerGraphCanvas.gainToY(gain, graphPlot)
+            val previous = standardFrequencies.getOrElse(index - 1) { frequency }
+            val next = standardFrequencies.getOrElse(index + 1) { frequency }
             val spacing = when (index) {
                 0 -> ln(next.toDouble() / frequency)
-                graphBandFrequencies.lastIndex -> ln(frequency.toDouble() / previous)
+                standardFrequencies.lastIndex -> ln(frequency.toDouble() / previous)
                 else -> (ln(frequency.toDouble() / previous) + ln(next.toDouble() / frequency)) / 2.0
             }
             val barWidth = (spacing / ln(1_000.0) * graph.width() * 0.52)
                 .toFloat().coerceIn(3.5f, 9f)
-            paint.color = when {
-                gain > 0.2f -> 0xCC52E0C4.toInt()
-                gain < -0.2f -> 0xCCFFBF69.toInt()
-                else -> 0x885B6B85.toInt()
+            val barColor = when {
+                gain < -0.2f -> amber
+                frequency < 160 -> cyan
+                frequency >= 1_000 -> accent
+                else -> amber
             }
+            paint.color = withAlpha(barColor, if (index == selected) 0xD0 else 0x9A)
             canvas.drawRoundRect(
                 x - barWidth / 2f,
-                minOf(graphCenterY(), y),
+                minOf(EqualizerGraphCanvas.gainToY(0f, graphPlot), y),
                 x + barWidth / 2f,
-                maxOf(graphCenterY(), y),
+                maxOf(EqualizerGraphCanvas.gainToY(0f, graphPlot), y),
                 barWidth / 2f,
                 barWidth / 2f,
                 paint
             )
         }
 
-        val response = android.graphics.Path()
+        val responsePoints = ArrayList<android.graphics.PointF>(181)
         val points = 180
         for (step in 0..points) {
             val ratio = step.toFloat() / points
             val frequency = 20.0 * exp(ln(1_000.0) * ratio)
-            val x = graph.left + ratio * graph.width()
-            val gain = engine.responseAt(frequency).coerceIn(-12.0, 12.0).toFloat()
-            val y = graphCenterY() - gain / dbRange * (graph.height() * 0.44f)
-            if (step == 0) response.moveTo(x, y) else response.lineTo(x, y)
+            val x = graphPlot.left + ratio * graphPlot.width()
+            val gain = engine.responseAt(frequency).coerceIn(-15.0, 15.0).toFloat()
+            responsePoints += android.graphics.PointF(
+                x,
+                EqualizerGraphCanvas.gainToY(gain, graphPlot)
+            )
         }
+        val response = EqualizerGraphCanvas.smoothPath(responsePoints)
         paint.style = android.graphics.Paint.Style.STROKE
-        paint.strokeWidth = 2.2f
         paint.strokeCap = android.graphics.Paint.Cap.ROUND
         paint.strokeJoin = android.graphics.Paint.Join.ROUND
-        paint.color = cyan
+        paint.shader = android.graphics.LinearGradient(
+            graphPlot.left,
+            0f,
+            graphPlot.right,
+            0f,
+            intArrayOf(withAlpha(cyan, 0x42), withAlpha(amber, 0x48), withAlpha(accent, 0x55)),
+            floatArrayOf(0f, 0.48f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        paint.strokeWidth = 9f
         canvas.drawPath(response, paint)
+        paint.shader = android.graphics.LinearGradient(
+            graphPlot.left,
+            0f,
+            graphPlot.right,
+            0f,
+            intArrayOf(withAlpha(cyan, 0xA0), withAlpha(amber, 0xA8), withAlpha(accent, 0xB0)),
+            floatArrayOf(0f, 0.48f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        paint.strokeWidth = 4.2f
+        canvas.drawPath(response, paint)
+        paint.shader = android.graphics.LinearGradient(
+            graphPlot.left,
+            0f,
+            graphPlot.right,
+            0f,
+            intArrayOf(cyan, amber, accent),
+            floatArrayOf(0f, 0.48f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        paint.strokeWidth = 2.2f
+        canvas.drawPath(response, paint)
+        paint.shader = null
         paint.style = android.graphics.Paint.Style.FILL
 
+        val pulse = if (visualizerStatus == "LIVE AUDIO SPECTRUM") {
+            ((kotlin.math.sin(android.os.SystemClock.uptimeMillis() / 360.0) + 1.0) * 0.5).toFloat()
+        } else {
+            0.45f
+        }
         engine.frequenciesHz.forEachIndexed { index, frequency ->
             val x = frequencyX(frequency.toDouble())
-            val y = graphCenterY() -
-                engine.gainsDb.getOrElse(index) { 0 }.coerceIn(-12, 12) /
-                dbRange * (graph.height() * 0.44f)
-            paint.color = if (index == selected) accent else cyan
-            canvas.drawCircle(x, y, if (index == selected) 8f else 6f, paint)
-            paint.color = panel
-            canvas.drawCircle(x, y, 3f, paint)
+            val gain = engine.responseAt(frequency.toDouble()).coerceIn(-15.0, 15.0).toFloat()
+            val y = EqualizerGraphCanvas.gainToY(gain, graphPlot)
+            val nodeColor = when {
+                index == selected -> accent
+                gain < -0.2f -> amber
+                frequency < 160 -> cyan
+                frequency >= 1_000 -> accent
+                else -> amber
+            }
+            paint.color = withAlpha(nodeColor, 0x33)
+            canvas.drawCircle(x, y, 10f, paint)
+            if (index == selected) {
+                paint.color = withAlpha(accent, (0x20 + pulse * 0x28).toInt())
+                canvas.drawCircle(x, y, 17f + pulse * 4f, paint)
+                paint.style = android.graphics.Paint.Style.STROKE
+                paint.color = withAlpha(accent, 0xB0)
+                paint.strokeWidth = 1.5f
+                canvas.drawCircle(x, y, 9f + pulse * 2f, paint)
+                paint.color = withAlpha(accent, 0x55)
+                canvas.drawCircle(x, y, 14f + pulse * 3f, paint)
+                paint.style = android.graphics.Paint.Style.FILL
+            }
+            paint.color = nodeColor
+            canvas.drawCircle(x, y, if (index == selected) 6f else 5f, paint)
+            paint.color = 0xFFEAF2FF.toInt()
+            canvas.drawCircle(x, y, 2f, paint)
+        }
+
+        if (engine.available) {
+            val selectedFrequency = engine.frequenciesHz.getOrElse(selected) { 1_000 }
+            val selectedGain = engine.gainsDb.getOrElse(selected) { 0 }
+            val selectedX = frequencyX(selectedFrequency.toDouble())
+            val selectedY = EqualizerGraphCanvas.gainToY(
+                engine.responseAt(selectedFrequency.toDouble()).coerceIn(-15.0, 15.0).toFloat(),
+                graphPlot
+            )
+            drawBandTooltip(canvas, selectedX, selectedY, selectedFrequency, selectedGain)
         }
 
         if (!engine.available) {
-            paint.color = 0xB90B1020.toInt()
+            paint.color = 0xB20B101B.toInt()
             canvas.drawRoundRect(graph, 16f, 16f, paint)
             drawText(canvas, "OUTPUT-MIX TIDAK TERSEDIA", graph.centerX(),
                 graph.centerY() - 3f, 11f, accent, center = true, bold = true)
@@ -777,13 +825,7 @@ private class EqualizerView(
         val top = graph.bottom + 18f
         val bottom = height - 52f
         rect.set(18f, top, width - 18f, bottom.coerceAtLeast(top + 50f))
-        paint.color = panel
-        canvas.drawRoundRect(rect, 16f, 16f, paint)
-        paint.style = android.graphics.Paint.Style.STROKE
-        paint.color = border
-        paint.strokeWidth = 1f
-        canvas.drawRoundRect(rect, 16f, 16f, paint)
-        paint.style = android.graphics.Paint.Style.FILL
+        drawGlassCard(canvas, rect, 20f, cyan, accent)
         val frequency = engine.frequenciesHz.getOrElse(selected) { 1_000 }
         val gain = engine.gainsDb.getOrElse(selected) { 0 }
         drawText(canvas, "BAND ${selected + 1}", 30f, top + 20f, 9f, muted, bold = true)
@@ -792,64 +834,354 @@ private class EqualizerView(
         drawText(canvas, "${if (gain > 0) "+" else ""}${gain} dB",
             width - 30f, top + 42f, 16f, accent, center = false, bold = true, alignRight = true)
 
-        val sliderLeft = 30f + 106f
-        val sliderRight = width - 30f - 115f
+        val sliderLeft = width * 0.36f
+        val sliderRight = width * 0.74f
         val sliderY = top + 36f
         slider = android.graphics.RectF(sliderLeft, top + 12f, sliderRight, top + 53f)
-        paint.color = 0xFF34415A.toInt()
-        canvas.drawRoundRect(sliderLeft, sliderY - 2f, sliderRight, sliderY + 2f, 4f, 4f, paint)
-        paint.color = accent
-        canvas.drawLine(sliderLeft, sliderY, sliderX(gain, sliderLeft, sliderRight), sliderY, paint)
-        canvas.drawCircle(sliderX(gain, sliderLeft, sliderRight), sliderY, 7f, paint)
+        drawGlowSlider(canvas, sliderLeft, sliderRight, sliderY, gain, accent, 0xFFC084FC.toInt())
         drawText(canvas, "${engine.minDb}", sliderLeft, top + 61f, 8f, muted)
         drawText(canvas, "0", sliderX(0, sliderLeft, sliderRight), top + 61f, 8f, muted, center = true)
         drawText(canvas, "+${engine.maxDb}", sliderRight, top + 61f, 8f, muted, alignRight = true)
 
-        drawText(canvas, "SUBWOOFER  20–200 Hz", 30f, top + 88f, 9f, muted, bold = true)
+        val knobCenterX = width * 0.63f
+        val knobCenterY = top + 119f
+        drawText(canvas, "SUBWOOFER  20–200 Hz", 30f, knobCenterY, 8f, muted, bold = true)
         drawText(
             canvas,
             "${if (engine.subwooferDb > 0) "+" else ""}${engine.subwooferDb} dB",
             width - 30f,
-            top + 88f,
-            10f,
+            knobCenterY,
+            9f,
             accent,
             bold = true,
             alignRight = true
         )
-        val subwooferY = top + 110f
-        subwooferSlider = android.graphics.RectF(sliderLeft, top + 91f, sliderRight, top + 132f)
-        paint.color = 0xFF34415A.toInt()
-        canvas.drawRoundRect(sliderLeft, subwooferY - 2f, sliderRight, subwooferY + 2f, 4f, 4f, paint)
-        paint.color = accent
-        canvas.drawLine(
-            sliderLeft,
-            subwooferY,
-            sliderX(engine.subwooferDb, sliderLeft, sliderRight),
-            subwooferY,
-            paint
-        )
-        canvas.drawCircle(sliderX(engine.subwooferDb, sliderLeft, sliderRight), subwooferY, 7f, paint)
-        drawText(canvas, "${engine.minDb}", sliderLeft, top + 132f, 8f, muted)
-        drawText(canvas, "0", sliderX(0, sliderLeft, sliderRight), top + 132f, 8f, muted, center = true)
-        drawText(canvas, "+${engine.maxDb}", sliderRight, top + 132f, 8f, muted, alignRight = true)
+        drawRotaryKnob(canvas, knobCenterX, knobCenterY, 22f, engine.subwooferDb)
         if (!engine.available) {
-            paint.color = 0x660B1020
+            paint.color = 0x660B101B
             canvas.drawRoundRect(rect, 16f, 16f, paint)
         }
     }
 
     private fun drawFooter(canvas: android.graphics.Canvas, width: Float, height: Float) {
+        val footer = android.graphics.RectF(18f, height - 38f, width - 18f, height - 6f)
+        drawGlassCard(canvas, footer, 14f, cyan, accent)
         val text = if (engine.available) {
             if (engine.enabled) "GLOBAL OUTPUT EQ  •  ${engine.frequenciesHz.size} BANDS"
             else "BYPASS  •  GLOBAL OUTPUT"
         } else {
-            "EQUALIZER GLOBAL BERGANTUNG PADA FIRMWARE"
+            "OUTPUT EQ UNAVAILABLE"
         }
-        drawText(canvas, text, 20f, height - 20f, 8f,
+        drawText(canvas, text, 28f, height - 19f, 8f,
             if (engine.available) cyan else accent, bold = true)
-        drawText(canvas, "PRESET  ·  A/B  ·  UNDO/REDO", width - 20f, height - 20f,
+        drawText(canvas, "PRESET  ·  A/B  ·  UNDO/REDO", width - 28f, height - 19f,
             8f, muted, alignRight = true)
     }
+
+    private fun drawGlassCard(
+        canvas: android.graphics.Canvas,
+        area: android.graphics.RectF,
+        radius: Float,
+        glowStart: Int,
+        glowEnd: Int
+    ) {
+        val previousShader = paint.shader
+        val previousStyle = paint.style
+        val previousColor = paint.color
+        val previousStrokeWidth = paint.strokeWidth
+
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.LinearGradient(
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            intArrayOf(0x19FFFFFF, 0x0FFFFFFF, 0x10182735),
+            floatArrayOf(0f, 0.5f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(area, radius, radius, paint)
+        paint.shader = android.graphics.RadialGradient(
+            area.left + area.width() * 0.18f,
+            area.top + area.height() * 0.48f,
+            area.width() * 0.9f,
+            intArrayOf(withAlpha(glowStart, 0x22), android.graphics.Color.TRANSPARENT),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(area, radius, radius, paint)
+
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        paint.shader = android.graphics.LinearGradient(
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            intArrayOf(withAlpha(glowStart, 0x65), withAlpha(glowEnd, 0x48)),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(area, radius, radius, paint)
+
+        paint.shader = previousShader
+        paint.style = previousStyle
+        paint.color = previousColor
+        paint.strokeWidth = previousStrokeWidth
+    }
+
+    private fun drawMasterToggle(canvas: android.graphics.Canvas, area: android.graphics.RectF) {
+        val active = engine.enabled
+        val radius = area.height() / 2f
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = null
+        paint.color = if (active) 0x2532D4BF else 0x18FFFFFF
+        canvas.drawRoundRect(area, radius, radius, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = 1.2f
+        paint.color = withAlpha(if (active) cyan else muted, if (active) 0xB0 else 0x55)
+        canvas.drawRoundRect(area, radius, radius, paint)
+        paint.style = android.graphics.Paint.Style.FILL
+
+        val thumbX = if (active) area.right - radius else area.left + radius
+        val thumbY = area.centerY()
+        val thumbColor = if (active) cyan else muted
+        paint.color = withAlpha(thumbColor, if (active) 0x3D else 0x20)
+        canvas.drawCircle(thumbX, thumbY, radius * 0.82f, paint)
+        paint.color = if (active) cyan else 0xFF66738A.toInt()
+        canvas.drawCircle(thumbX, thumbY, radius * 0.52f, paint)
+        if (active) {
+            paint.color = 0xFFD9FFFA.toInt()
+            canvas.drawCircle(thumbX - 2f, thumbY - 2f, radius * 0.19f, paint)
+        }
+        drawText(
+            canvas,
+            if (active) "ON" else "OFF",
+            if (active) area.left + radius * 0.82f else area.right - radius * 0.82f,
+            area.centerY(),
+            8f,
+            if (active) cyan else muted,
+            center = true,
+            bold = true
+        )
+    }
+
+    private fun drawGlowSlider(
+        canvas: android.graphics.Canvas,
+        left: Float,
+        right: Float,
+        y: Float,
+        value: Int,
+        startColor: Int,
+        endColor: Int
+    ) {
+        val knobX = sliderX(value, left, right)
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = null
+        paint.color = 0xAA202A3B.toInt()
+        canvas.drawRoundRect(left, y - 3f, right, y + 3f, 4f, 4f, paint)
+        paint.color = 0xFF46536A.toInt()
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = 0.8f
+        canvas.drawRoundRect(left, y - 3.5f, right, y + 3.5f, 4f, 4f, paint)
+        paint.style = android.graphics.Paint.Style.FILL
+        if (knobX > left) {
+            paint.shader = android.graphics.LinearGradient(
+                left,
+                y,
+                maxOf(knobX, left + 1f),
+                y,
+                startColor,
+                endColor,
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(left, y - 2.5f, knobX, y + 2.5f, 4f, 4f, paint)
+            paint.shader = null
+        }
+        paint.color = withAlpha(startColor, 0x42)
+        canvas.drawCircle(knobX, y, 12f, paint)
+        paint.color = startColor
+        canvas.drawCircle(knobX, y, 7f, paint)
+        paint.color = 0xFFDDE7FA.toInt()
+        canvas.drawCircle(knobX, y, 3f, paint)
+    }
+
+    private fun drawRotaryKnob(
+        canvas: android.graphics.Canvas,
+        centerX: Float,
+        centerY: Float,
+        radius: Float,
+        gainDb: Int
+    ) {
+        subwooferKnobBounds.set(
+            centerX - radius - 12f,
+            centerY - radius - 12f,
+            centerX + radius + 12f,
+            centerY + radius + 12f
+        )
+        val outerRadius = radius + 2f
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.RadialGradient(
+            centerX - radius * 0.35f,
+            centerY - radius * 0.45f,
+            outerRadius * 1.65f,
+            intArrayOf(0xFF344054.toInt(), 0xFF182234.toInt(), 0xFF090E18.toInt()),
+            floatArrayOf(0f, 0.62f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(centerX, centerY, outerRadius, paint)
+        paint.shader = null
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        paint.color = 0xFF53627A.toInt()
+        canvas.drawCircle(centerX, centerY, outerRadius, paint)
+
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.RadialGradient(
+            centerX - radius * 0.25f,
+            centerY - radius * 0.32f,
+            radius * 1.4f,
+            intArrayOf(0xFF303A4E.toInt(), 0xFF151D2C.toInt(), 0xFF0A101A.toInt()),
+            floatArrayOf(0f, 0.58f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(centerX, centerY, radius - 2f, paint)
+        paint.shader = null
+
+        val range = (engine.maxDb - engine.minDb).coerceAtLeast(1)
+        val fraction = ((gainDb - engine.minDb).toFloat() / range).coerceIn(0f, 1f)
+        val sweep = 270f * fraction
+        subwooferKnobArc.set(
+            centerX - radius + 1f,
+            centerY - radius + 1f,
+            centerX + radius - 1f,
+            centerY + radius - 1f
+        )
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeCap = android.graphics.Paint.Cap.ROUND
+        paint.strokeWidth = 3.2f
+        paint.color = 0xFF303A4D.toInt()
+        canvas.drawArc(subwooferKnobArc, 135f, 270f, false, paint)
+        paint.shader = android.graphics.LinearGradient(
+            centerX - radius,
+            centerY - radius,
+            centerX + radius,
+            centerY + radius,
+            intArrayOf(accent, 0xFFC084FC.toInt(), 0xFFE879F9.toInt()),
+            floatArrayOf(0f, 0.52f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        paint.color = withAlpha(accent, 0x45)
+        paint.strokeWidth = 7f
+        canvas.drawArc(subwooferKnobArc, 135f, sweep, false, paint)
+        paint.color = android.graphics.Color.WHITE
+        paint.strokeWidth = 3f
+        canvas.drawArc(subwooferKnobArc, 135f, sweep, false, paint)
+        paint.shader = null
+
+        val tickValues = intArrayOf(engine.minDb, 0, engine.maxDb)
+        tickValues.distinct().forEach { tickValue ->
+            val tickFraction = ((tickValue - engine.minDb).toFloat() / range).coerceIn(0f, 1f)
+            val radians = Math.toRadians(135.0 + tickFraction.toDouble() * 270.0)
+            val inner = outerRadius + 2f
+            val outer = outerRadius + 6f
+            val startX = centerX + cos(radians).toFloat() * inner
+            val startY = centerY + sin(radians).toFloat() * inner
+            val endX = centerX + cos(radians).toFloat() * outer
+            val endY = centerY + sin(radians).toFloat() * outer
+            paint.color = withAlpha(if (tickValue == 0) accent else muted, 0xB0)
+            paint.strokeWidth = if (tickValue == 0) 1.4f else 1f
+            canvas.drawLine(startX, startY, endX, endY, paint)
+        }
+
+        val indicatorAngle = Math.toRadians(135.0 + sweep.toDouble())
+        val indicatorX = centerX + cos(indicatorAngle).toFloat() * radius * 0.55f
+        val indicatorY = centerY + sin(indicatorAngle).toFloat() * radius * 0.55f
+        paint.color = accent
+        paint.strokeWidth = 1.8f
+        canvas.drawLine(centerX, centerY, indicatorX, indicatorY, paint)
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.color = 0xFFE9D5FF.toInt()
+        canvas.drawCircle(indicatorX, indicatorY, 2f, paint)
+        paint.color = 0xFF0B111C.toInt()
+        canvas.drawCircle(centerX, centerY, 3f, paint)
+    }
+
+    private fun drawBandTooltip(
+        canvas: android.graphics.Canvas,
+        nodeX: Float,
+        nodeY: Float,
+        frequency: Int,
+        gainDb: Int
+    ) {
+        val signedGain = if (gainDb > 0) "+$gainDb" else "$gainDb"
+        val label = "BAND ${selected + 1}  •  ${formatFrequency(frequency)}  •  $signedGain dB"
+        paint.textSize = 7.5f
+        paint.typeface = android.graphics.Typeface.create(
+            "sans-serif",
+            android.graphics.Typeface.BOLD
+        )
+        val pillWidth = (paint.measureText(label) + 22f).coerceAtMost(graph.width() - 20f)
+        val pillHeight = 27f
+        if (graph.height() < pillHeight + 72f) return
+        val below = nodeY + pillHeight + 20f < graph.bottom - 34f
+        val pillTop = (if (below) nodeY + 13f else nodeY - pillHeight - 13f)
+            .coerceIn(graph.top + 27f, graph.bottom - pillHeight - 24f)
+        val pillLeft = (nodeX - pillWidth / 2f)
+            .coerceIn(graph.left + 10f, graph.right - pillWidth - 10f)
+        val pill = android.graphics.RectF(pillLeft, pillTop, pillLeft + pillWidth, pillTop + pillHeight)
+
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = null
+        paint.color = 0xE6192437.toInt()
+        val pointer = android.graphics.Path().apply {
+            val pointerX = nodeX.coerceIn(pill.left + 10f, pill.right - 10f)
+            if (below) {
+                moveTo(pointerX - 5f, pill.top + 1f)
+                lineTo(pointerX, pill.top - 5f)
+                lineTo(pointerX + 5f, pill.top + 1f)
+            } else {
+                moveTo(pointerX - 5f, pill.bottom - 1f)
+                lineTo(pointerX, pill.bottom + 5f)
+                lineTo(pointerX + 5f, pill.bottom - 1f)
+            }
+            close()
+        }
+        canvas.drawPath(pointer, paint)
+        canvas.drawRoundRect(pill, pillHeight / 2f, pillHeight / 2f, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        paint.shader = android.graphics.LinearGradient(
+            pill.left,
+            pill.top,
+            pill.right,
+            pill.bottom,
+            withAlpha(accent, 0xA0),
+            withAlpha(cyan, 0x66),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(pill, pillHeight / 2f, pillHeight / 2f, paint)
+        paint.shader = null
+        paint.style = android.graphics.Paint.Style.FILL
+        drawText(
+            canvas,
+            label,
+            pill.centerX(),
+            pill.centerY(),
+            7.5f,
+            0xFFEAF2FF.toInt(),
+            center = true,
+            bold = true
+        )
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        android.graphics.Color.argb(
+            alpha.coerceIn(0, 255),
+            android.graphics.Color.red(color),
+            android.graphics.Color.green(color),
+            android.graphics.Color.blue(color)
+        )
 
     override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
         val x = event.x / density
@@ -865,12 +1197,37 @@ private class EqualizerView(
                     dragMode = "enable"
                     return true
                 }
+                if (subwooferKnobBounds.contains(x, y) && engine.available) {
+                    val doubleTap = lastSubwooferTapTime > 0L &&
+                        event.eventTime - lastSubwooferTapTime <=
+                        android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
+                    engine.beginEdit()
+                    if (doubleTap) {
+                        engine.setSubwooferGain(0)
+                        dragMode = "knobReset"
+                        lastSubwooferTapTime = 0L
+                    } else {
+                        dragMode = "subwooferKnob"
+                        knobDownX = x
+                        knobDownY = y
+                        knobStartGain = engine.subwooferDb.toFloat()
+                        knobDragGain = knobStartGain
+                        knobLastAngle = knobTouchAngle(x, y)
+                        knobVerticalDrag = hypot(
+                            x - subwooferKnobBounds.centerX(),
+                            y - subwooferKnobBounds.centerY()
+                        ) < 16f
+                        knobMoved = false
+                    }
+                    invalidate()
+                    return true
+                }
                 if (graph.contains(x, y) && engine.available) {
                     selected = engine.frequenciesHz.indices.minByOrNull { index ->
                         val nx = frequencyX(engine.frequenciesHz[index].toDouble())
-                        val ny = graphCenterY() -
-                            engine.gainsDb.getOrElse(index) { 0 }.coerceIn(-12, 12) /
-                            12f * (graph.height() * 0.44f)
+                        val gain = engine.responseAt(engine.frequenciesHz[index].toDouble())
+                            .coerceIn(-15.0, 15.0).toFloat()
+                        val ny = EqualizerGraphCanvas.gainToY(gain, graphPlot)
                         (nx - x) * (nx - x) + (ny - y) * (ny - y)
                     } ?: 0
                     engine.beginEdit()
@@ -885,19 +1242,13 @@ private class EqualizerView(
                     updateGainFromX(x)
                     return true
                 }
-                if (subwooferSlider.contains(x, y) && engine.available) {
-                    engine.beginEdit()
-                    dragMode = "subwoofer"
-                    updateSubwooferFromX(x)
-                    return true
-                }
                 return true
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 when (dragMode) {
                     "node" -> updateGainFromY(y)
                     "slider" -> updateGainFromX(x)
-                    "subwoofer" -> updateSubwooferFromX(x)
+                    "subwooferKnob" -> updateSubwooferFromKnob(x, y)
                 }
                 return true
             }
@@ -910,7 +1261,20 @@ private class EqualizerView(
                     "help" -> actions.showHelp()
                     "status" -> actions.showStatus()
                     "enable" -> engine.setEnabled(!engine.enabled)
-                    "node", "slider", "subwoofer" -> engine.endEdit()
+                    "node", "slider", "subwooferKnob", "knobReset" -> engine.endEdit()
+                }
+                if (dragMode == "subwooferKnob") {
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_UP &&
+                        !knobMoved
+                    ) {
+                        lastSubwooferTapTime = event.eventTime
+                    } else {
+                        lastSubwooferTapTime = 0L
+                    }
+                } else if (dragMode == "knobReset" ||
+                    event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                ) {
+                    lastSubwooferTapTime = 0L
                 }
                 dragMode = ""
                 invalidate()
@@ -921,12 +1285,9 @@ private class EqualizerView(
     }
 
     private fun updateGainFromY(y: Float) {
-        val relative = ((graphCenterY() - y) / (graph.height() * 0.44f)).coerceIn(-1f, 1f)
-        val gain = if (relative >= 0f) {
-            relative * engine.maxDb
-        } else {
-            -relative * engine.minDb
-        }
+        val relative = ((graphPlot.centerY() - y) /
+            (graphPlot.height() * 0.46f)).coerceIn(-1f, 1f)
+        val gain = relative * 15f
         engine.setGain(selected, gain.toInt().coerceIn(engine.minDb, engine.maxDb))
         invalidate()
     }
@@ -940,20 +1301,46 @@ private class EqualizerView(
         invalidate()
     }
 
-    private fun updateSubwooferFromX(x: Float) {
-        val left = subwooferSlider.left
-        val right = subwooferSlider.right
-        if (right <= left) return
-        val ratio = ((x - left) / (right - left)).coerceIn(0f, 1f)
-        engine.setSubwooferGain((engine.minDb + ratio * (engine.maxDb - engine.minDb)).toInt())
+    private fun updateSubwooferFromKnob(x: Float, y: Float) {
+        val deltaX = x - knobDownX
+        val deltaY = y - knobDownY
+        if (hypot(deltaX, deltaY) > 8f) knobMoved = true
+        if (!knobVerticalDrag && abs(deltaY) > 10f && abs(deltaY) > abs(deltaX) * 1.25f) {
+            knobVerticalDrag = true
+        }
+
+        val range = (engine.maxDb - engine.minDb).coerceAtLeast(1)
+        if (knobVerticalDrag) {
+            knobDragGain = knobStartGain - deltaY * (range / 100f)
+        } else {
+            val distanceFromCenter = hypot(
+                x - subwooferKnobBounds.centerX(),
+                y - subwooferKnobBounds.centerY()
+            )
+            if (distanceFromCenter >= 8f) {
+                val angle = knobTouchAngle(x, y)
+                val deltaAngle = ((angle - knobLastAngle + 540f) % 360f) - 180f
+                knobDragGain += deltaAngle * (range / 270f)
+                knobLastAngle = angle
+            }
+        }
+        engine.setSubwooferGain(
+            knobDragGain.roundToInt().coerceIn(engine.minDb, engine.maxDb)
+        )
         invalidate()
     }
 
-    private fun graphCenterY() = graph.top + graph.height() * 0.5f
+    private fun knobTouchAngle(x: Float, y: Float): Float =
+        Math.toDegrees(
+            atan2(
+                (y - subwooferKnobBounds.centerY()).toDouble(),
+                (x - subwooferKnobBounds.centerX()).toDouble()
+            )
+        ).toFloat()
 
     private fun frequencyX(frequency: Double): Float {
         val ratio = (ln(frequency.coerceIn(20.0, 20_000.0) / 20.0) / ln(1_000.0)).toFloat()
-        return graph.left + ratio * graph.width()
+        return graphPlot.left + ratio * graphPlot.width()
     }
 
     private fun sliderX(gain: Int, left: Float, right: Float): Float {
@@ -968,14 +1355,28 @@ private class EqualizerView(
         color: Int,
         active: Boolean
     ) {
-        paint.color = if (active) 0xFF22314A.toInt() else 0xFF171F31.toInt()
-        canvas.drawRoundRect(area, 10f, 10f, paint)
-        paint.style = android.graphics.Paint.Style.STROKE
-        paint.color = border
-        paint.strokeWidth = 1f
-        canvas.drawRoundRect(area, 10f, 10f, paint)
         paint.style = android.graphics.Paint.Style.FILL
-        drawText(canvas, label, area.centerX(), area.centerY() + 3f,
+        paint.shader = null
+        paint.color = if (active) 0x1DFFFFFF else 0x10FFFFFF
+        canvas.drawRoundRect(area, area.height() / 2f, area.height() / 2f, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.shader = android.graphics.LinearGradient(
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            intArrayOf(
+                withAlpha(if (active) color else muted, if (active) 0x70 else 0x45),
+                withAlpha(border, 0x88)
+            ),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(area, area.height() / 2f, area.height() / 2f, paint)
+        paint.shader = null
+        paint.style = android.graphics.Paint.Style.FILL
+        drawText(canvas, label, area.centerX(), area.centerY(),
             8f, if (active) color else muted, center = true, bold = true)
     }
 
@@ -999,7 +1400,12 @@ private class EqualizerView(
             alignRight -> android.graphics.Paint.Align.RIGHT
             else -> android.graphics.Paint.Align.LEFT
         }
-        canvas.drawText(text, x, y, paint)
+        val baseline = if (center) {
+            y - (paint.fontMetrics.ascent + paint.fontMetrics.descent) / 2f
+        } else {
+            y
+        }
+        canvas.drawText(text, x, baseline, paint)
     }
 
     private fun formatFrequency(value: Int): String = when {
