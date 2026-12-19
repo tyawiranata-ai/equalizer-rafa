@@ -457,11 +457,12 @@ private class EqualizerView(
     private val graphBandFrequencies = listOf(
         25, 40, 63, 100, 160, 250, 400, 630, 1_000, 1_600, 2_500, 4_000, 6_300, 10_000, 16_000
     )
-    private val background = 0xFF111217.toInt()
-    private val panel = 0xFF191B22.toInt()
-    private val muted = 0xFF8A8D9A.toInt()
-    private val cyan = 0xFF69E6D2.toInt()
-    private val accent = 0xFFFFC857.toInt()
+    private val background = context.getColor(R.color.app_background)
+    private val panel = context.getColor(R.color.surface)
+    private val border = context.getColor(R.color.surface_border)
+    private val muted = context.getColor(R.color.text_muted)
+    private val cyan = context.getColor(R.color.accent_teal)
+    private val accent = context.getColor(R.color.accent_violet)
 
     init {
         isFocusable = true
@@ -548,7 +549,12 @@ private class EqualizerView(
         canvas.scale(density, density)
         val width = this.width / density
         val height = this.height / density
-        canvas.drawColor(background)
+        paint.shader = android.graphics.LinearGradient(
+            0f, 0f, width, height,
+            background, 0xFF111A2D.toInt(), android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, width, height, paint)
+        paint.shader = null
         buttonRects.clear()
         drawHeader(canvas, width)
 
@@ -629,11 +635,16 @@ private class EqualizerView(
         paint.style = android.graphics.Paint.Style.FILL
         paint.shader = android.graphics.LinearGradient(
             0f, graph.top, 0f, graph.bottom,
-            0xFF20232D.toInt(), 0xFF15171D.toInt(), android.graphics.Shader.TileMode.CLAMP
+            0xFF202B43.toInt(), 0xFF121929.toInt(), android.graphics.Shader.TileMode.CLAMP
         )
         rect.set(graph)
-        canvas.drawRoundRect(rect, 12f, 12f, paint)
+        canvas.drawRoundRect(rect, 16f, 16f, paint)
         paint.shader = null
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.color = border
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 16f, 16f, paint)
+        paint.style = android.graphics.Paint.Style.FILL
 
         drawText(canvas, "15-BAND RESPONSE", graph.left + 12f, graph.top - 7f, 8f, cyan, bold = true)
         val deviceLabel = if (engine.available) "DEVICE: ${engine.deviceBandCount} BANDS"
@@ -646,7 +657,7 @@ private class EqualizerView(
         val labelsDb = listOf(12, 6, 0, -6, -12)
         labelsDb.forEach { db ->
             val y = graphCenterY() - db / dbRange * (graph.height() * 0.44f)
-            paint.color = if (db == 0) 0xFF646976.toInt() else 0xFF30333D.toInt()
+            paint.color = if (db == 0) 0xFF68758D.toInt() else 0xFF29344A.toInt()
             paint.strokeWidth = if (db == 0) 1.2f else 0.7f
             canvas.drawLine(graph.left, y, graph.right, y, paint)
             drawText(canvas, if (db > 0) "+$db" else "$db", graph.left + 5f, y - 3f, 8f, muted)
@@ -655,7 +666,7 @@ private class EqualizerView(
         val labelsHz = listOf(20, 100, 1_000, 10_000, 20_000)
         labelsHz.forEach { frequency ->
             val x = frequencyX(frequency.toDouble())
-            paint.color = 0xFF2A2D35.toInt()
+            paint.color = 0xFF29344A.toInt()
             paint.strokeWidth = 0.7f
             canvas.drawLine(x, graph.top, x, graph.bottom, paint)
             drawText(canvas, when (frequency) {
@@ -670,7 +681,7 @@ private class EqualizerView(
         visualizerLevels.forEachIndexed { index, level ->
             val x = frequencyX(standardFrequencies[index].toDouble())
             val barHeight = (level * maxVisualizerHeight).coerceAtLeast(2f)
-            paint.color = 0x8069E6D2.toInt()
+            paint.color = 0x8052E0C4.toInt()
             canvas.drawRoundRect(
                 x - 3f,
                 visualizerBaseline - barHeight,
@@ -705,9 +716,9 @@ private class EqualizerView(
             val barWidth = (spacing / ln(1_000.0) * graph.width() * 0.52)
                 .toFloat().coerceIn(3.5f, 9f)
             paint.color = when {
-                gain > 0.2f -> 0xCC69E6D2.toInt()
-                gain < -0.2f -> 0xCCFFC857.toInt()
-                else -> 0x885B6070.toInt()
+                gain > 0.2f -> 0xCC52E0C4.toInt()
+                gain < -0.2f -> 0xCCFFBF69.toInt()
+                else -> 0x885B6B85.toInt()
             }
             canvas.drawRoundRect(
                 x - barWidth / 2f,
@@ -750,12 +761,12 @@ private class EqualizerView(
         }
 
         if (!engine.available) {
-            paint.color = 0xB9111217.toInt()
-            canvas.drawRoundRect(graph, 12f, 12f, paint)
+            paint.color = 0xB90B1020.toInt()
+            canvas.drawRoundRect(graph, 16f, 16f, paint)
             drawText(canvas, "OUTPUT-MIX TIDAK TERSEDIA", graph.centerX(),
                 graph.centerY() - 3f, 11f, accent, center = true, bold = true)
             drawText(canvas, "Ketuk STATUS untuk detail perangkat", graph.centerX(),
-                graph.centerY() + 16f, 9f, 0xFFD0D2DA.toInt(), center = true)
+                graph.centerY() + 16f, 9f, 0xFFDCE5F5.toInt(), center = true)
         }
     }
 
@@ -764,11 +775,16 @@ private class EqualizerView(
         val bottom = height - 52f
         rect.set(18f, top, width - 18f, bottom.coerceAtLeast(top + 50f))
         paint.color = panel
-        canvas.drawRoundRect(rect, 12f, 12f, paint)
+        canvas.drawRoundRect(rect, 16f, 16f, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.color = border
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 16f, 16f, paint)
+        paint.style = android.graphics.Paint.Style.FILL
         val frequency = engine.frequenciesHz.getOrElse(selected) { 1_000 }
         val gain = engine.gainsDb.getOrElse(selected) { 0 }
         drawText(canvas, "BAND ${selected + 1}", 30f, top + 20f, 9f, muted, bold = true)
-        drawText(canvas, formatFrequency(frequency), 30f, top + 42f, 16f, 0xFFF4F4F7.toInt(), bold = true)
+        drawText(canvas, formatFrequency(frequency), 30f, top + 42f, 16f, 0xFFF1F5FF.toInt(), bold = true)
         drawText(canvas, "GAIN", width - 102f, top + 20f, 9f, muted, bold = true)
         drawText(canvas, "${if (gain > 0) "+" else ""}${gain} dB",
             width - 30f, top + 42f, 16f, accent, center = false, bold = true, alignRight = true)
@@ -777,7 +793,7 @@ private class EqualizerView(
         val sliderRight = width - 30f - 115f
         val sliderY = top + 36f
         slider = android.graphics.RectF(sliderLeft, top + 12f, sliderRight, top + 53f)
-        paint.color = 0xFF3A3D48.toInt()
+        paint.color = 0xFF34415A.toInt()
         canvas.drawRoundRect(sliderLeft, sliderY - 2f, sliderRight, sliderY + 2f, 4f, 4f, paint)
         paint.color = accent
         canvas.drawLine(sliderLeft, sliderY, sliderX(gain, sliderLeft, sliderRight), sliderY, paint)
@@ -799,7 +815,7 @@ private class EqualizerView(
         )
         val subwooferY = top + 110f
         subwooferSlider = android.graphics.RectF(sliderLeft, top + 91f, sliderRight, top + 132f)
-        paint.color = 0xFF3A3D48.toInt()
+        paint.color = 0xFF34415A.toInt()
         canvas.drawRoundRect(sliderLeft, subwooferY - 2f, sliderRight, subwooferY + 2f, 4f, 4f, paint)
         paint.color = accent
         canvas.drawLine(
@@ -814,8 +830,8 @@ private class EqualizerView(
         drawText(canvas, "0", sliderX(0, sliderLeft, sliderRight), top + 132f, 8f, muted, center = true)
         drawText(canvas, "+${engine.maxDb}", sliderRight, top + 132f, 8f, muted, alignRight = true)
         if (!engine.available) {
-            paint.color = 0x66111117
-            canvas.drawRoundRect(rect, 12f, 12f, paint)
+            paint.color = 0x660B1020
+            canvas.drawRoundRect(rect, 16f, 16f, paint)
         }
     }
 
@@ -949,8 +965,13 @@ private class EqualizerView(
         color: Int,
         active: Boolean
     ) {
-        paint.color = if (active) 0xFF242730.toInt() else 0xFF1B1D24.toInt()
-        canvas.drawRoundRect(area, 7f, 7f, paint)
+        paint.color = if (active) 0xFF22314A.toInt() else 0xFF171F31.toInt()
+        canvas.drawRoundRect(area, 10f, 10f, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.color = border
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(area, 10f, 10f, paint)
+        paint.style = android.graphics.Paint.Style.FILL
         drawText(canvas, label, area.centerX(), area.centerY() + 3f,
             8f, if (active) color else muted, center = true, bold = true)
     }
